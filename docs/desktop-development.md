@@ -45,6 +45,16 @@ Rust 由 `rust-toolchain.toml` 固定為 1.99.1。Mod 原始碼只留本機；�
 
 正式發布前使用 `node scripts/set-version.cjs vX.Y.Z` 同步 npm、packager、Cargo 及 lockfile 版號，新增 `docs/releases/vX.Y.Z.md` 更新說明，再提交已編譯 Mod。GitHub 工作流程要求 tag 和已提交版號一致；各平台產物先存為 Release 草稿，待更新清單與 Mod 上傳完成才正式公開，避免使用者收到不完整版本。
 
+### 更新官方遊戲前端
+
+官方前端取自 Android 安裝包解開後的 `RFfiles/assets`（3.4.0 內建官方 3.2.0，`web_version` 20261205）。`web/` 只收 `static/`、`tiles/`、`asset-manifest.json`、`favicon.ico`、`transporter.html`；`passionfruit/` 由執行期下載，`index.android.bundle`、`dexopt/` 等 Android 專用檔不收。
+
+1. 先逐檔比對 `static/`、`tiles/` 雜湊，只替換有變動的檔案，並覆蓋 `asset-manifest.json`。
+2. `web/index.html` 保留桌面端版本：標題 ReversedFront、先載入 `desktop_bridge.js`、最後載入 Mod；只改 `main.*.css`／`main.*.js` 檔名。
+3. 檢查橋接層與 Mod 依賴的官方 class（`Login_*`、`PortalMap_*`、`ShortMessage_*`）、路由（`users/log_in`、`portalmap`、`store/*`）與 websocket 事件（`cities`、`city_sites`、`city_bonuses`）仍存在。官方中文字串以 `\uXXXX` 跳脫儲存，比對時需轉碼。
+4. `window.deviceInfo` 不可設定 `app_version`，讓官方前端使用內建版號；伺服器依此判斷強制更新。
+5. 以開發版實測自動登入、主大廳、城鎮地圖、懸停名稱、航線及城鎮資訊視窗後再發版。
+
 若草稿版本因發布流程失敗，可修正 main 的 workflow，再從 Actions 的 Release → Run workflow 輸入既有 tag。流程會重新 checkout 該 tag，桌面內嵌 Mod ref 與更新清單也使用該 tag 的 commit；不需要改寫已推送標籤。macOS `lipo -verify_arch` 的輸入檔必須放在旗標之前。
 
 三個平台已上傳完成時，可勾選 `publish_only` 只重試 Mod／更新清單及公開步驟；完整性檢查仍要求所有平台安裝包齊全。草稿需從 Release 列表取得 ID，且下載網址使用暫時的 `untagged-*`；產生更新清單前轉為正式 tag 網址，再由既有驗證器檢查來源、名稱及上傳狀態。

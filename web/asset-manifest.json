@@ -1,7 +1,7 @@
 {
   "files": {
-    "main.css": "./static/css/main.550f37e9.css",
-    "main.js": "./static/js/main.6980f94d.js",
+    "main.css": "./static/css/main.ab1fd54c.css",
+    "main.js": "./static/js/main.1801588c.js",
     "static/js/685.4835ae4f.chunk.js": "./static/js/685.4835ae4f.chunk.js",
     "static/media/americacover.mp4": "./static/media/americacover.030f9ae00ffe0f7411ac.mp4",
     "static/media/doorFog_once.gif": "./static/media/doorFog_once.e0e63f46fd9dcfd66ac4.gif",
@@ -163,7 +163,7 @@
     "static/media/getFetch.cjs": "./static/media/getFetch.7a7a1c81840c96d5a3ea.cjs"
   },
   "entrypoints": [
-    "static/css/main.550f37e9.css",
-    "static/js/main.6980f94d.js"
+    "static/css/main.ab1fd54c.css",
+    "static/js/main.1801588c.js"
   ]
 }
