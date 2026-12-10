@@ -78,3 +78,5 @@ web/mod/data/config.json
 
 desktop/target/
 desktop/resources/
+web/mod/.update.lock
+web/mod/update.json

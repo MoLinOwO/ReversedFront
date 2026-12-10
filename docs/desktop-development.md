@@ -19,13 +19,24 @@ GPUI 視窗 → 原生 WebView → 本機 HTTP 遊戲頁面／已編譯 Mod
 ```
 
 - `gpui_host.rs` 持有 WebView、獨立 profile、Tokio runtime 及程序槽位鎖；GUI 操作回到 GPUI 執行緒。
+- 多開是多個 ReversedFront 程序，每個程序持有一個槽位及 `account-slots/<slot>` WebView profile。最多 64 個槽位；本機 HTTP 服務優先使用 `49152 + slot`，若該埠無法綁定則改用系統分配的暫時埠。
 - `host.rs` 提供後端所需路徑、資源管理與退出／全螢幕通道。
-- `commands.rs` 保留既有 24 個桌面命令、camelCase 參數及回傳格式。
+- `commands.rs` 維持 Mod 使用中的命令名稱、camelCase 參數與回傳契約；更新流程另提供 `prefetch_update`，並在合併檢查結果中回報 `otherInstances`。
 - `native_bridge.js` 在可信任的本機頂層頁面注入；`__RF_DESKTOP__` 為新入口，`__TAURI__.core.invoke` 保留給既有 Mod。商城及 Discord iframe 不取得原生橋接。
 - IPC 驗證本機 origin、每次程序啟動的 capability、頁面識別、參數與大小；過期頁面回覆會被忽略。HTTP 靜態服務不提供帳號庫、設定 JSON 或 Mod 原始碼。
-- 城鎮資訊、勢力圖、飛機／港口航線、商城和 Discord 懸浮窗沿用既有網頁模組。Windows 原生 WebView 會覆蓋同範圍的 GPUI 控制項，因此遊戲浮層繼續由 DOM 顯示。
+- Mod 功能選單由網頁 DOM 建立：浮動按鈕可拖曳並以 `localStorage` 記住位置；選單包含勢力圖、帳號與音量控制，以及桌面操作。`Esc` 在沒有對話框或遊戲內嵌網頁時切換選單。Windows 原生 WebView 會覆蓋同範圍的 GPUI 控制項，因此遊戲浮層繼續由 DOM 顯示。
+- 城鎮資訊、勢力圖、飛機／港口航線與商城沿用網頁模組。大廳的 `APP:openUrl` 忽略伺服器提供的 `lobby_url`，改開固定 Discord 邀請；桌面端先呼叫系統預設瀏覽器，啟動失敗才嘗試遊戲內 iframe。這條路徑只提供社群連結，不是 Discord 客戶端整合；iframe 也不取得原生橋接。
 - 帳號庫與素材沿用既有路徑：開發版位於 `web/`；Windows 發行版優先使用可寫入的執行檔目錄，其他情況使用既有應用程式資料位置。`accounts.db` 不進入安裝包。
-- 每個程序持有獨立槽位和 WebView profile；SQLite WAL 與帳號設定契約維持原狀。更新仍需先關閉其他程序，更新鎖保留至父程序真正退出，下載檔仍進系統下載資料夾。
+- SQLite WAL 與帳號設定契約維持原狀。桌面安裝前仍須關閉其他程序；更新鎖保留至父程序真正退出，安裝檔下載至系統下載資料夾。
+
+### 更新通知與安裝次序
+
+- 啟動後約 2.5 秒會靜默呼叫 `check_all_updates`，同時檢查桌面版和 Mod；前端等兩項結果返回後才決定通知或自動套用。
+- 啟動時自動套用 Mod 的條件必須全部成立：來源為 `GitHub main`、桌面版檢查成功、沒有桌面版更新、沒有其他 ReversedFront 程序，而且使用者尚未暫緩這組更新。GitHub API 無法使用時會回退到最新 Release 的 `update.json`；該來源保留為手動提示。舊後端未提供 `otherInstances` 時也不自動套用。
+- 「稍後」或關閉詳細對話框會把目前桌面版本與 Mod ref 組成的更新鍵記在 `localStorage`；相同更新鍵不再主動提醒，版本或 ref 改變後會重新提示。
+- 桌面版更新可先用 `prefetch_update` 在背景下載安裝檔，不取得安裝更新鎖。使用者確認後只呼叫 `perform_update` 安裝桌面包；安裝包已含對應版本的編譯 Mod 和 bundled ref 標記，不會在安裝前先呼叫 `download_mod_update`。新程序啟動後再檢查 GitHub `main`，以辨識打包後新增的 Mod 變更。
+- 更新詳情對話框以 tag 版本組成 `https://raw.githubusercontent.com/MoLinOwO/ReversedFront/vX.Y.Z/docs/releases/vX.Y.Z.md`，直接抓取 Markdown 並顯示在同一個對話框。此流程不載入 GitHub HTML 頁面或 iframe；讀取失敗時顯示錯誤並允許重試。
+- Mod 更新提示可選擇立即套用並重新載入遊戲頁面；桌面版有更新時則安裝該桌面包所附的 Mod，安裝前不另外覆寫 Mod 資源。
 
 ## 開發與驗證
 

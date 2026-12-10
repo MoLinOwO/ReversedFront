@@ -3,10 +3,16 @@ use fs2::FileExt;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
+use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -31,18 +37,22 @@ const UPDATE_WAIT_INTERVAL: Duration = Duration::from_millis(150);
 struct GithubRelease {
     tag_name: String,
     assets: Vec<GithubReleaseAsset>,
+    html_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GithubReleaseAsset {
     name: String,
     browser_download_url: String,
+    size: Option<u64>,
+    digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct StaticUpdateManifest {
     tag_name: String,
     assets: Vec<GithubReleaseAsset>,
+    html_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -51,7 +61,22 @@ pub struct UpdateInfo {
     pub download_url: String,
     pub filename: String,
     pub has_update: bool,
+    pub current_version: String,
+    pub release_url: Option<String>,
+    pub size: Option<u64>,
 }
+
+type InstallerDigest = [u8; 32];
+type InstallerCacheKey = (PathBuf, String);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TrustedAssetMetadata {
+    digest: Option<InstallerDigest>,
+    size: Option<u64>,
+}
+
+static SESSION_INSTALLER_DIGESTS: OnceLock<Mutex<HashMap<InstallerCacheKey, InstallerDigest>>> =
+    OnceLock::new();
 
 /// 從 tag 或檔名中解析版本號，支援語意化版本（例如 v3.1.1）。
 fn extract_version(value: &str) -> Option<String> {
@@ -149,25 +174,240 @@ fn download_dir() -> Result<PathBuf, String> {
     Ok(directory)
 }
 
-fn save_download_file(filename: &str, content: &[u8]) -> Result<PathBuf, String> {
-    let directory = download_dir()?;
-    let destination = directory.join(filename);
-    let partial = directory.join(format!(".{filename}.part-{}", std::process::id()));
-
-    fs::write(&partial, content)
-        .map_err(|e| format!("無法儲存更新檔 {}：{}", partial.display(), e))?;
-    if destination.exists() {
-        fs::remove_file(&destination).map_err(|e| {
-            let _ = fs::remove_file(&partial);
-            format!("無法覆蓋下載檔 {}：{}", destination.display(), e)
-        })?;
+fn parse_sha256_digest(value: &str) -> Option<InstallerDigest> {
+    let value = value.strip_prefix("sha256:")?;
+    if value.len() != 64 || !value.is_ascii() {
+        return None;
     }
-    fs::rename(&partial, &destination).map_err(|e| {
-        let _ = fs::remove_file(&partial);
-        format!("無法完成更新檔下載 {}：{}", destination.display(), e)
-    })?;
 
-    Ok(destination)
+    let mut digest = [0; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(digest)
+}
+
+fn sha256_digest(bytes: &[u8]) -> InstallerDigest {
+    Sha256::digest(bytes).into()
+}
+
+fn installer_file_digest(path: &Path) -> Result<Option<(InstallerDigest, u64)>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("無法檢查更新檔 {}：{}", path.display(), error));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(None);
+    }
+
+    let mut file = File::open(path)
+        .map_err(|error| format!("無法讀取更新檔 {}：{}", path.display(), error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut bytes = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("無法計算更新檔雜湊 {}：{}", path.display(), error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        bytes += read as u64;
+    }
+    Ok(Some((hasher.finalize().into(), bytes)))
+}
+
+fn session_digest_cache() -> &'static Mutex<HashMap<InstallerCacheKey, InstallerDigest>> {
+    SESSION_INSTALLER_DIGESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn session_digest(key: &InstallerCacheKey) -> Result<Option<InstallerDigest>, String> {
+    session_digest_cache()
+        .lock()
+        .map(|cache| cache.get(key).copied())
+        .map_err(|_| "更新檔快取鎖已損毀".to_owned())
+}
+
+fn validate_installer_size(expected_size: Option<u64>, bytes: u64) -> Result<(), String> {
+    if bytes == 0 || expected_size.is_some_and(|expected| expected != bytes) {
+        return Err("更新安裝檔大小不符或檔案為空".to_owned());
+    }
+    Ok(())
+}
+
+fn save_download_file(
+    directory: &Path,
+    filename: &str,
+    url: &str,
+    content: &[u8],
+    digest: InstallerDigest,
+) -> Result<PathBuf, String> {
+    let destination = directory.join(filename);
+    let partial = directory.join(format!(".{filename}.part-{}", uuid::Uuid::new_v4()));
+    let key = (destination.clone(), url.to_owned());
+
+    let result = (|| {
+        fs::write(&partial, content)
+            .map_err(|e| format!("無法儲存更新檔 {}：{}", partial.display(), e))?;
+        let mut cache = session_digest_cache()
+            .lock()
+            .map_err(|_| "更新檔快取鎖已損毀".to_owned())?;
+        if installer_file_digest(&destination)?
+            .is_some_and(|(existing_digest, _)| existing_digest == digest)
+        {
+            cache.insert(key, digest);
+            return Ok(destination.clone());
+        }
+
+        match fs::remove_file(&destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "無法覆蓋下載檔 {}：{}",
+                    destination.display(),
+                    error
+                ));
+            }
+        }
+        if let Err(error) = fs::rename(&partial, &destination) {
+            if installer_file_digest(&destination)?
+                .is_some_and(|(existing_digest, _)| existing_digest == digest)
+            {
+                cache.insert(key, digest);
+                return Ok(destination.clone());
+            }
+            return Err(format!(
+                "無法完成更新檔下載 {}：{}",
+                destination.display(),
+                error
+            ));
+        }
+        cache.insert(key, digest);
+        Ok(destination.clone())
+    })();
+    let _ = fs::remove_file(&partial);
+    result
+}
+
+#[derive(Debug)]
+struct DownloadedInstaller {
+    path: PathBuf,
+    bytes: u64,
+}
+
+async fn download_installer(
+    url: &str,
+    filename: &str,
+    directory: &Path,
+) -> Result<DownloadedInstaller, String> {
+    validate_download_request(url, filename)?;
+    let metadata = github_asset_metadata(url, filename).await;
+    download_installer_with_metadata(url, filename, directory, metadata).await
+}
+
+fn trusted_asset_metadata(
+    release: &GithubRelease,
+    url: &str,
+    filename: &str,
+) -> TrustedAssetMetadata {
+    release
+        .assets
+        .iter()
+        .find(|asset| asset.name == filename && asset.browser_download_url == url)
+        .map(|asset| TrustedAssetMetadata {
+            digest: asset.digest.as_deref().and_then(parse_sha256_digest),
+            size: asset.size,
+        })
+        .unwrap_or_default()
+}
+
+async fn github_asset_metadata(url: &str, filename: &str) -> TrustedAssetMetadata {
+    let Ok(client) = update_client() else {
+        return TrustedAssetMetadata::default();
+    };
+    let Ok(response) = client.get(RELEASES_API_URL).send().await else {
+        return TrustedAssetMetadata::default();
+    };
+    if !response.status().is_success()
+        || response.url().scheme() != "https"
+        || response.url().host_str() != Some("api.github.com")
+    {
+        return TrustedAssetMetadata::default();
+    }
+    let Ok(release) = response.json::<GithubRelease>().await else {
+        return TrustedAssetMetadata::default();
+    };
+    trusted_asset_metadata(&release, url, filename)
+}
+
+async fn download_installer_with_metadata(
+    url: &str,
+    filename: &str,
+    directory: &Path,
+    metadata: TrustedAssetMetadata,
+) -> Result<DownloadedInstaller, String> {
+    let destination = directory.join(filename);
+    let key = (destination.clone(), url.to_owned());
+    let reusable_digest = match metadata.digest {
+        Some(digest) => Some(digest),
+        None => session_digest(&key)?,
+    };
+    if let Some(expected_digest) = reusable_digest {
+        if let Some((actual_digest, bytes)) = installer_file_digest(&destination)? {
+            if actual_digest == expected_digest {
+                if metadata.digest.is_some() {
+                    session_digest_cache()
+                        .lock()
+                        .map_err(|_| "更新檔快取鎖已損毀".to_owned())?
+                        .insert(key, expected_digest);
+                }
+                return Ok(DownloadedInstaller {
+                    path: destination,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let client = download_client()?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("GitHub update download failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub update download failed: {}",
+            response.status()
+        ));
+    }
+    let response_size = response.content_length();
+
+    let content = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Failed to read update: {error}"))?;
+    let bytes = content.len() as u64;
+    validate_installer_size(metadata.size, bytes)?;
+    validate_installer_size(response_size, bytes)?;
+    let digest = sha256_digest(&content);
+    if metadata.digest.is_some_and(|expected| expected != digest) {
+        return Err("更新安裝檔 SHA-256 雜湊不符".to_owned());
+    }
+    let path = save_download_file(directory, filename, url, &content, digest)?;
+    Ok(DownloadedInstaller { path, bytes })
+}
+
+/// Cache an installer in Downloads without locking or closing any game instance.
+pub async fn prefetch_update(url: &str, filename: &str) -> Result<Value, String> {
+    validate_download_request(url, filename)?;
+    let installer = download_installer(url, filename, &download_dir()?).await?;
+    Ok(json!({ "path": installer.path, "ready": true, "bytes": installer.bytes }))
 }
 
 #[derive(Debug)]
@@ -408,13 +648,18 @@ fn install_downloaded_update(args: &StandaloneUpdateArgs) -> Result<bool, String
             Command::new("msiexec")
                 .arg("/i")
                 .arg(&args.installer)
+                .args(["/passive", "/norestart"])
                 .arg(format!("INSTALLDIR={}", args.target_dir.display()))
                 .status()
                 .map_err(|error| format!("無法啟動 MSI 更新程式：{}", error))?
         } else {
-            // NSIS 的 /D 參數必須是最後一個參數，確保更新到目前的安裝目錄。
+            use std::os::windows::process::CommandExt;
+            // NSIS needs /D last and unquoted, even when the directory contains spaces.
+            let mut install_dir = std::ffi::OsString::from("/D=");
+            install_dir.push(&args.target_dir);
             Command::new(&args.installer)
-                .arg(format!("/D={}", args.target_dir.display()))
+                .arg("/S")
+                .raw_arg(install_dir)
                 .status()
                 .map_err(|error| format!("無法啟動 Windows 更新程式：{}", error))?
         };
@@ -487,6 +732,9 @@ async fn check_update_from_api(
         version: remote_version,
         download_url: asset.browser_download_url.clone(),
         filename: asset.name.clone(),
+        current_version: current_version.to_owned(),
+        release_url: release.html_url.clone(),
+        size: asset.size,
     })
 }
 
@@ -516,6 +764,7 @@ async fn check_update_from_manifest(
     let manifest_release = GithubRelease {
         tag_name: manifest.tag_name,
         assets: manifest.assets,
+        html_url: manifest.html_url,
     };
     let Some(asset) = select_release_asset(&manifest_release) else {
         return Err(format!(
@@ -529,6 +778,9 @@ async fn check_update_from_manifest(
         version: remote_version,
         download_url: asset.browser_download_url.clone(),
         filename: asset.name.clone(),
+        current_version: current_version.to_owned(),
+        release_url: manifest_release.html_url.clone(),
+        size: asset.size,
     })
 }
 
@@ -569,16 +821,48 @@ fn is_newer(remote: &str, current: &str) -> bool {
 }
 
 fn validate_download_request(url: &str, filename: &str) -> Result<(), String> {
-    if !url.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX) {
+    let Some(asset_path) = url.strip_prefix(GITHUB_RELEASE_DOWNLOAD_PREFIX) else {
         return Err("拒絕非 GitHub Releases 的更新下載網址".to_string());
+    };
+
+    if asset_path
+        .chars()
+        .any(|character| matches!(character, '%' | '?' | '#' | '\\'))
+    {
+        return Err("更新下載網址包含不允許的路徑字元".to_string());
+    }
+    let mut segments = asset_path.split('/');
+    let tag = segments.next().unwrap_or_default();
+    let remote_filename = segments.next().unwrap_or_default();
+    if tag.is_empty() || remote_filename.is_empty() || segments.next().is_some() {
+        return Err("更新下載網址路徑無效".to_string());
     }
 
-    let path = Path::new(filename);
-    if path.file_name().and_then(|name| name.to_str()) != Some(filename) {
+    if remote_filename != filename
+        || filename.is_empty()
+        || filename.starts_with('.')
+        || !filename.is_ascii()
+        || !filename
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
         return Err("更新檔名無效".to_string());
     }
 
-    if extract_version(filename).is_none() || release_asset_priority(filename).is_none() {
+    let Some(version) = tag.strip_prefix('v') else {
+        return Err("GitHub Releases 更新標籤無效".to_string());
+    };
+    let version_parts: Vec<_> = version.split('.').collect();
+    if version_parts.len() < 2
+        || version_parts
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()))
+        || extract_version(filename).as_deref() != Some(version)
+    {
+        return Err("更新檔名與 GitHub Releases 標籤不符".to_string());
+    }
+
+    if release_asset_priority(filename).is_none() {
         return Err("GitHub Releases 沒有支援目前平台的更新檔".to_string());
     }
 
@@ -633,27 +917,10 @@ pub async fn download_and_install(
         return Err("偵測到其他 ReversedFront 視窗，請先關閉其他視窗後再更新".to_string());
     }
 
-    let client = download_client()?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub update download failed: {}", e))?;
-
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub update download failed: {}",
-            response.status()
-        ));
-    }
-
-    let content = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read update: {}", e))?;
-
     // 更新安裝檔放在系統下載目錄，讓使用者可以保留並檢查實際下載的檔案。
-    let installer_path = save_download_file(filename, &content)?;
+    let installer_path = download_installer(url, filename, &download_dir()?)
+        .await?
+        .path;
 
     #[cfg(unix)]
     if installer_path.extension().and_then(|ext| ext.to_str()) == Some("AppImage") {
@@ -756,9 +1023,316 @@ pub async fn download_and_install(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_version, is_newer, parse_standalone_update_args};
+    use super::*;
     use std::ffi::OsString;
-    use std::path::PathBuf;
+
+    #[test]
+    fn installer_file_digest_checks_content_and_size() {
+        let root =
+            std::env::temp_dir().join(format!("rf-installer-digest-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("installer.exe");
+        assert_eq!(installer_file_digest(&path).unwrap(), None);
+        fs::write(&path, b"cached").unwrap();
+        assert_eq!(
+            installer_file_digest(&path).unwrap(),
+            Some((sha256_digest(b"cached"), 6))
+        );
+        fs::write(&path, b"tamper").unwrap();
+        assert_eq!(
+            installer_file_digest(&path).unwrap(),
+            Some((sha256_digest(b"tamper"), 6))
+        );
+        fs::remove_dir_all(root).unwrap();
+        assert!(validate_installer_size(Some(6), 6).is_ok());
+        assert!(validate_installer_size(None, 6).is_ok());
+        assert!(validate_installer_size(Some(6), 5).is_err());
+        assert!(validate_installer_size(Some(6), 7).is_err());
+        assert!(validate_installer_size(None, 0).is_err());
+    }
+
+    #[test]
+    fn unknown_download_size_replaces_cache_and_cleans_temporary_files() {
+        let root = std::env::temp_dir().join(format!("rf-prefetch-save-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("installer.exe");
+        fs::write(&path, b"cached").unwrap();
+        let url = "https://github.com/MoLinOwO/ReversedFront/releases/download/v3.4.1/ReversedFront_v3.4.1.exe";
+        let digest = sha256_digest(b"remote");
+        assert_eq!(
+            save_download_file(&root, "installer.exe", url, b"remote", digest).unwrap(),
+            path
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"remote");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+        let blocked = root.join("blocked.exe");
+        fs::create_dir(&blocked).unwrap();
+        assert!(save_download_file(&root, "blocked.exe", url, b"remote", digest).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn single_window_session_cache_reuses_a_prefetched_installer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use warp::Filter;
+
+        let root = std::env::temp_dir().join(format!("rf-prefetch-cache-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let filename = "installer.exe";
+        let path = root.join(filename);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let route_requests = Arc::clone(&requests);
+        let (address, server) = warp::serve(warp::any().map(move || {
+            route_requests.fetch_add(1, Ordering::SeqCst);
+            "remote"
+        }))
+        .try_bind_ephemeral(([127, 0, 0, 1], 0))
+        .unwrap();
+        let server_task = tokio::spawn(server);
+        let url = format!("http://{address}/installer");
+
+        let prefetched = download_installer_with_metadata(
+            &url,
+            filename,
+            &root,
+            TrustedAssetMetadata::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prefetched.path, path);
+        assert_eq!(fs::read(&path).unwrap(), b"remote");
+
+        let installer = download_installer_with_metadata(
+            &url,
+            filename,
+            &root,
+            TrustedAssetMetadata::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(installer.path, path);
+        assert_eq!(installer.bytes, 6);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server_task.abort();
+        let _ = server_task.await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_size_cache_corruption_is_refetched() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use warp::Filter;
+
+        let root =
+            std::env::temp_dir().join(format!("rf-prefetch-corrupt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let filename = "installer.exe";
+        let path = root.join(filename);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let route_requests = Arc::clone(&requests);
+        let (address, server) = warp::serve(warp::any().map(move || {
+            route_requests.fetch_add(1, Ordering::SeqCst);
+            "remote"
+        }))
+        .try_bind_ephemeral(([127, 0, 0, 1], 0))
+        .unwrap();
+        let server_task = tokio::spawn(server);
+        let url = format!("http://{address}/installer");
+
+        download_installer_with_metadata(&url, filename, &root, TrustedAssetMetadata::default())
+            .await
+            .unwrap();
+        fs::write(&path, b"evil!!").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 6);
+
+        let repaired = download_installer_with_metadata(
+            &url,
+            filename,
+            &root,
+            TrustedAssetMetadata::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(repaired.bytes, 6);
+        assert_eq!(fs::read(&path).unwrap(), b"remote");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        server_task.abort();
+        let _ = server_task.await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn github_digest_verifies_cache_before_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use warp::Filter;
+
+        let root =
+            std::env::temp_dir().join(format!("rf-prefetch-digest-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let filename = "installer.exe";
+        let path = root.join(filename);
+        fs::write(&path, b"remote").unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let route_requests = Arc::clone(&requests);
+        let (address, server) = warp::serve(warp::any().map(move || {
+            route_requests.fetch_add(1, Ordering::SeqCst);
+            "remote"
+        }))
+        .try_bind_ephemeral(([127, 0, 0, 1], 0))
+        .unwrap();
+        let server_task = tokio::spawn(server);
+        let url = format!("http://{address}/installer");
+        let metadata = TrustedAssetMetadata {
+            digest: Some(sha256_digest(b"remote")),
+            size: Some(6),
+        };
+
+        download_installer_with_metadata(&url, filename, &root, metadata)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        fs::write(&path, b"evil!!").unwrap();
+        download_installer_with_metadata(&url, filename, &root, metadata)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&path).unwrap(), b"remote");
+        server_task.abort();
+        let _ = server_task.await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_leave_one_complete_verified_installer() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use warp::Filter;
+
+        const DOWNLOADS: usize = 4;
+        let root = std::env::temp_dir().join(format!("rf-prefetch-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let route_requests = Arc::clone(&requests);
+        let route = warp::any().and_then(move || {
+            let requests = Arc::clone(&route_requests);
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                while requests.load(Ordering::SeqCst) < DOWNLOADS {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, Infallible>("remote")
+            }
+        });
+        let (address, server) = warp::serve(route)
+            .try_bind_ephemeral(([127, 0, 0, 1], 0))
+            .unwrap();
+        let server_task = tokio::spawn(server);
+        let url = format!("http://{address}/installer");
+        let mut tasks = Vec::new();
+        for _ in 0..DOWNLOADS {
+            let root = root.clone();
+            let url = url.clone();
+            tasks.push(tokio::spawn(async move {
+                download_installer_with_metadata(
+                    &url,
+                    "installer.exe",
+                    &root,
+                    TrustedAssetMetadata::default(),
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap().unwrap().bytes, 6);
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), DOWNLOADS);
+        assert_eq!(fs::read(root.join("installer.exe")).unwrap(), b"remote");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        server_task.abort();
+        let _ = server_task.await;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trusted_release_digest_requires_exact_asset_url_and_name() {
+        let digest = sha256_digest(b"remote");
+        let encoded = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let url = "https://github.com/MoLinOwO/ReversedFront/releases/download/v3.4.1/ReversedFront_v3.4.1.exe";
+        let filename = "ReversedFront_v3.4.1.exe";
+        let release: GithubRelease = serde_json::from_value(json!({
+            "tag_name": "v3.4.1",
+            "assets": [{
+                "name": filename,
+                "browser_download_url": url,
+                "size": 6,
+                "digest": format!("sha256:{encoded}")
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            trusted_asset_metadata(&release, url, filename),
+            TrustedAssetMetadata {
+                digest: Some(digest),
+                size: Some(6)
+            }
+        );
+        assert_eq!(
+            trusted_asset_metadata(&release, "https://github.com/other", filename),
+            TrustedAssetMetadata::default()
+        );
+    }
+
+    #[test]
+    fn validates_release_filename_and_rejects_remote_traversal() {
+        let filename = "ReversedFront_v3.4.1.exe";
+        let url = format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/{filename}");
+        assert!(validate_download_request(&url, filename).is_ok());
+        assert!(validate_download_request(&url, "ReversedFront_v3.4.1.msi").is_err());
+        for unsafe_url in [
+            format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/../{filename}"),
+            format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/%2e%2e/{filename}"),
+            format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/{filename}?download=1"),
+            format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/{filename}/extra"),
+        ] {
+            assert!(validate_download_request(&unsafe_url, filename).is_err());
+        }
+    }
+
+    #[test]
+    fn release_metadata_is_optional_for_legacy_manifests() {
+        let release: GithubRelease = serde_json::from_value(json!({
+            "tag_name": "v3.4.1",
+            "assets": [{ "name": "ReversedFront_v3.4.1.exe", "browser_download_url": "https://example.test" }]
+        }))
+        .unwrap();
+        assert!(release.html_url.is_none());
+        assert!(release.assets[0].size.is_none());
+        assert!(release.assets[0].digest.is_none());
+        let info = serde_json::to_value(UpdateInfo {
+            version: "3.4.1".to_owned(),
+            download_url: "https://example.test".to_owned(),
+            filename: "ReversedFront_v3.4.1.exe".to_owned(),
+            has_update: true,
+            current_version: "3.4.0".to_owned(),
+            release_url: None,
+            size: None,
+        })
+        .unwrap();
+        assert_eq!(info["current_version"], "3.4.0");
+        assert_eq!(info["release_url"], Value::Null);
+        assert_eq!(info["size"], Value::Null);
+    }
 
     #[test]
     fn extracts_semantic_versions() {

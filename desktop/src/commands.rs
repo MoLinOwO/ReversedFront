@@ -212,8 +212,13 @@ pub async fn check_for_updates() -> Value {
 
 /// 一次查詢桌面版與 Mod 版本，交給前端顯示同一個更新通知。
 pub async fn check_all_updates(host: &DesktopHost) -> Value {
-    let app_result = updater::check_update(env!("CARGO_PKG_VERSION")).await;
-    let mod_result = mod_updater::check_for_update(host).await;
+    let (app_result, mod_result) = tokio::join!(
+        updater::check_update(env!("CARGO_PKG_VERSION")),
+        mod_updater::check_for_update(host)
+    );
+    // ponytail: unavailable slot information counts as busy; installation rechecks it.
+    let other_instances =
+        crate::has_other_processes(&host.app_data_dir, host.process_slot).unwrap_or(true);
 
     let app_update = match app_result {
         Ok(info) => serde_json::json!({
@@ -238,8 +243,14 @@ pub async fn check_all_updates(host: &DesktopHost) -> Value {
 
     serde_json::json!({
         "app": app_update,
-        "mod": mod_update
+        "mod": mod_update,
+        "otherInstances": other_instances
     })
+}
+
+/// Download an installer without reserving the application update lock.
+pub async fn prefetch_update(url: String, filename: String) -> Result<Value, String> {
+    updater::prefetch_update(&url, &filename).await
 }
 
 pub async fn perform_update(
@@ -421,6 +432,10 @@ pub async fn dispatch(host: &DesktopHost, command: &str, args: Value) -> Result<
         }
         "check_for_updates" => Ok(check_for_updates().await),
         "check_all_updates" => Ok(check_all_updates(host).await),
+        "prefetch_update" => {
+            let args: UpdateArgs = decode_args(command, args)?;
+            prefetch_update(args.url, args.filename).await
+        }
         "perform_update" => {
             let args: UpdateArgs = decode_args(command, args)?;
             perform_update(host, args.url, args.filename).await?;
@@ -483,6 +498,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(target.target_account.unwrap()["accountName"], "test");
+    }
+
+    #[test]
+    fn validates_prefetch_update_arguments() {
+        let args: UpdateArgs = decode_args(
+            "prefetch_update",
+            serde_json::json!({
+                "url": "https://github.com/MoLinOwO/ReversedFront/releases/download/v3.4.1/ReversedFront_v3.4.1.exe",
+                "filename": "ReversedFront_v3.4.1.exe"
+            }),
+        )
+        .unwrap();
+        assert!(args.url.starts_with("https://github.com/"));
+        assert_eq!(args.filename, "ReversedFront_v3.4.1.exe");
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({ "url": "https://example.test" }),
+            serde_json::json!({ "url": 1, "filename": "update.exe" }),
+            serde_json::json!({ "url": "https://example.test", "filename": null }),
+        ] {
+            assert!(decode_args::<UpdateArgs>("prefetch_update", invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn prefetch_rejects_untrusted_urls_before_downloading() {
+        assert!(prefetch_update(
+            "https://example.test/update.exe".to_owned(),
+            "ReversedFront_v3.4.1.exe".to_owned()
+        )
+        .await
+        .unwrap_err()
+        .contains("拒絕非 GitHub Releases"));
+        let trusted =
+            "https://github.com/MoLinOwO/ReversedFront/releases/download/v3.4.1/update.exe";
+        for filename in ["../ReversedFront_v3.4.1.exe", "update.txt", ""] {
+            assert!(prefetch_update(trusted.to_owned(), filename.to_owned())
+                .await
+                .is_err());
+        }
     }
 
     #[test]

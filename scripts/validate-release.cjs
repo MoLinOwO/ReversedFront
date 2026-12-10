@@ -48,6 +48,15 @@ function validateResources(directory) {
     if (!files.includes(required)) errors.push('缺少打包資源：' + required);
   }
   for (const file of files) {
+    if (file === 'mod/update.json') {
+      try {
+        const marker = JSON.parse(fs.readFileSync(path.join(directory, file), 'utf8'));
+        if (Object.keys(marker).length !== 1 || !/^[a-f0-9]{40}$/i.test(marker.ref_name)) throw new Error();
+      } catch {
+        errors.push('內建 Mod 版本標記無效');
+      }
+      continue;
+    }
     const allowed = ['index.html', 'desktop_bridge.js', 'favicon.ico', 'transporter.html'].includes(file)
       || file.startsWith('static/') || file.startsWith('tiles/')
       || (file.startsWith('mod/js/') && isCompiledModJs(file.slice('mod/js/'.length)))

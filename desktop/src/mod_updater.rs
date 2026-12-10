@@ -60,11 +60,26 @@ struct TreeEntry {
     #[serde(rename = "type")]
     entry_type: String,
     size: Option<u64>,
+    sha: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ModTreeShas {
+    js: String,
+    data: String,
+}
+
+impl ModTreeShas {
+    fn is_valid(&self) -> bool {
+        is_sha(&self.js) && is_sha(&self.data)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct UpdateState {
     ref_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree_shas: Option<ModTreeShas>,
 }
 
 fn client() -> Result<Client> {
@@ -189,20 +204,70 @@ fn state_path(host: &DesktopHost) -> Result<PathBuf> {
     Ok(update_root(host)?.join("update.json"))
 }
 
-fn local_ref(host: &DesktopHost) -> Result<String> {
+fn local_state(host: &DesktopHost) -> Result<UpdateState> {
     let path = state_path(host)?;
     if let Ok(content) = fs::read_to_string(path) {
         if let Ok(state) = serde_json::from_str::<UpdateState>(&content) {
-            if is_sha(&state.ref_name) {
-                return Ok(state.ref_name);
+            if is_sha(&state.ref_name)
+                && (state.ref_name != BUNDLED_REF || state.tree_shas.is_some())
+            {
+                return Ok(state);
             }
         }
     }
-    Ok(BUNDLED_REF.to_string())
+    let tree_shas = ModTreeShas {
+        js: env!("RF_BUNDLED_MOD_JS_TREE").to_owned(),
+        data: env!("RF_BUNDLED_MOD_DATA_TREE").to_owned(),
+    };
+    Ok(UpdateState {
+        ref_name: BUNDLED_REF.to_owned(),
+        tree_shas: tree_shas.is_valid().then_some(tree_shas),
+    })
 }
 
 fn is_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn mod_tree_shas(entries: &[TreeEntry]) -> Option<ModTreeShas> {
+    let tree_sha = |path| {
+        entries
+            .iter()
+            .find(|entry| entry.path == path && matches!(entry.entry_type.as_str(), "dir" | "tree"))
+            .and_then(|entry| entry.sha.as_ref())
+            .filter(|sha| is_sha(sha))
+            .cloned()
+    };
+    Some(ModTreeShas {
+        js: tree_sha("web/mod/js")?,
+        data: tree_sha("web/mod/data")?,
+    })
+}
+
+fn has_mod_update(
+    current: &UpdateState,
+    remote_ref: &str,
+    remote_trees: Option<&ModTreeShas>,
+) -> bool {
+    match (
+        current.tree_shas.as_ref().filter(|trees| trees.is_valid()),
+        remote_trees.filter(|trees| trees.is_valid()),
+    ) {
+        (Some(current), Some(remote)) => current != remote,
+        _ => current.ref_name != remote_ref,
+    }
+}
+
+async fn fetch_mod_tree_shas(client: &Client, remote_ref: &str) -> Result<Option<ModTreeShas>> {
+    let entries = client
+        .get(format!("{API_BASE}/contents/web/mod"))
+        .query(&[("ref", remote_ref)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Vec<TreeEntry>>()
+        .await?;
+    Ok(mod_tree_shas(&entries))
 }
 
 fn allowed_path(path: &str) -> bool {
@@ -261,11 +326,23 @@ async fn check_for_update_from_api(host: &DesktopHost, client: &Client) -> Resul
         bail!("GitHub 回傳的版本識別碼格式錯誤");
     }
 
-    let current = local_ref(host)?;
+    let current = local_state(host)?;
+    // Resolve main first so its commit, directory trees and eventual download agree.
+    let remote_trees = if current
+        .tree_shas
+        .as_ref()
+        .is_some_and(ModTreeShas::is_valid)
+    {
+        fetch_mod_tree_shas(client, &remote.sha).await?
+    } else {
+        None
+    };
     Ok(json!({
-        "hasUpdate": current != remote.sha,
-        "currentRef": current,
+        "hasUpdate": has_mod_update(&current, &remote.sha, remote_trees.as_ref()),
+        "currentRef": current.ref_name,
         "remoteRef": remote.sha,
+        "downloadUrl": null,
+        "filename": null,
         "repository": REPOSITORY,
         "source": "GitHub main"
     }))
@@ -285,10 +362,11 @@ async fn check_for_update_from_manifest(host: &DesktopHost, client: &Client) -> 
         bail!("靜態更新描述檔的 Mod 版本識別碼格式錯誤");
     }
 
-    let current = local_ref(host)?;
+    let current = local_state(host)?;
     Ok(json!({
-        "hasUpdate": current != mod_update.remote_ref,
-        "currentRef": current,
+        // Release manifests currently omit tree IDs, preserving commit comparison.
+        "hasUpdate": has_mod_update(&current, &mod_update.remote_ref, None),
+        "currentRef": current.ref_name,
         "remoteRef": mod_update.remote_ref,
         "downloadUrl": mod_update.download_url,
         "filename": mod_update.filename,
@@ -368,6 +446,15 @@ async fn download_archive_and_install(
 ) -> Result<Value, String> {
     validate_archive_request(remote_ref, url, filename).map_err(|e| e.to_string())?;
 
+    // Static fallback must still install when GitHub's metadata API is unavailable.
+    let tree_shas = if let Ok(tree_client) = client() {
+        fetch_mod_tree_shas(&tree_client, remote_ref)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     let client = download_client().map_err(|e| e.to_string())?;
     let response = client
         .get(url)
@@ -463,6 +550,7 @@ async fn download_archive_and_install(
         state_path,
         serde_json::to_vec_pretty(&UpdateState {
             ref_name: remote_ref.to_string(),
+            tree_shas,
         })
         .map_err(|e| e.to_string())?,
     )
@@ -492,6 +580,7 @@ async fn download_and_install_inner(host: &DesktopHost, remote_ref: &str) -> Res
     if tree.truncated {
         bail!("GitHub 檔案清單過大，取消更新以避免不完整安裝");
     }
+    let tree_shas = mod_tree_shas(&tree.tree);
 
     let files: Vec<&TreeEntry> = tree
         .tree
@@ -581,6 +670,7 @@ async fn download_and_install_inner(host: &DesktopHost, remote_ref: &str) -> Res
         state_path(host)?,
         serde_json::to_vec_pretty(&UpdateState {
             ref_name: remote_ref.to_string(),
+            tree_shas,
         })?,
     )?;
     FileExt::unlock(&lock_file)?;
@@ -624,6 +714,70 @@ mod tests {
             std::process::id(),
             UPDATE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn mod_content_comparison_ignores_unrelated_commits_and_detects_each_tree() {
+        let current = UpdateState {
+            ref_name: "a".repeat(40),
+            tree_shas: Some(ModTreeShas {
+                js: "b".repeat(40),
+                data: "c".repeat(40),
+            }),
+        };
+        let mut remote = ModTreeShas {
+            js: "b".repeat(40),
+            data: "c".repeat(40),
+        };
+        assert!(!has_mod_update(&current, &"d".repeat(40), Some(&remote)));
+        remote.js = "e".repeat(40);
+        assert!(has_mod_update(&current, &current.ref_name, Some(&remote)));
+        remote.js = "b".repeat(40);
+        remote.data = "f".repeat(40);
+        assert!(has_mod_update(&current, &current.ref_name, Some(&remote)));
+        assert!(has_mod_update(&current, &"d".repeat(40), None));
+        assert!(!has_mod_update(&current, &current.ref_name, None));
+    }
+
+    #[test]
+    fn update_state_remains_compatible_without_tree_shas() {
+        let legacy = json!({ "ref_name": "a".repeat(40) });
+        let mut current: UpdateState = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(current.tree_shas.is_none());
+        assert_eq!(serde_json::to_value(&current).unwrap(), legacy);
+        let remote = ModTreeShas {
+            js: "b".repeat(40),
+            data: "c".repeat(40),
+        };
+        assert!(has_mod_update(&current, &"d".repeat(40), Some(&remote)));
+        current.tree_shas = Some(remote);
+        let saved = serde_json::to_value(&current).unwrap();
+        assert_eq!(saved["ref_name"], current.ref_name);
+        assert_eq!(saved["tree_shas"]["js"], "b".repeat(40));
+        let restored: UpdateState = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.tree_shas, current.tree_shas);
+    }
+
+    #[test]
+    fn extracts_valid_tree_shas_from_contents_and_recursive_tree_responses() {
+        for entry_type in ["dir", "tree"] {
+            let mut entries: Vec<TreeEntry> = serde_json::from_value(json!([
+                { "path": "web/mod/js", "type": entry_type, "sha": "b".repeat(40) },
+                { "path": "web/mod/data", "type": entry_type, "sha": "c".repeat(40) }
+            ]))
+            .unwrap();
+            assert_eq!(
+                mod_tree_shas(&entries),
+                Some(ModTreeShas {
+                    js: "b".repeat(40),
+                    data: "c".repeat(40)
+                })
+            );
+            entries[0].sha = Some("invalid".to_owned());
+            assert!(mod_tree_shas(&entries).is_none());
+            entries.remove(0);
+            assert!(mod_tree_shas(&entries).is_none());
+        }
     }
 
     #[test]

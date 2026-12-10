@@ -29,6 +29,15 @@ pub struct DesktopRuntime {
 }
 
 pub(crate) const MAX_PROCESS_SLOTS: usize = 64;
+// ponytail: the 64 process slots reserve private ports 49152..49215.
+const LOCAL_SERVER_PORT_BASE: u16 = 49152;
+
+fn bind_server_port<T, E>(
+    process_slot: usize,
+    mut bind: impl FnMut(u16) -> Result<T, E>,
+) -> Result<T, E> {
+    bind(LOCAL_SERVER_PORT_BASE + process_slot as u16).or_else(|_| bind(0))
+}
 
 pub(crate) fn update_lock_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(".reversedfront-update.lock")
@@ -413,7 +422,9 @@ pub fn prepare(ui_tx: std::sync::mpsc::Sender<host::UiRequest>) -> anyhow::Resul
             .or(assets_route)
             .or(static_route),
     );
-    let (address, server) = warp::serve(routes).try_bind_ephemeral(([127, 0, 0, 1], 0))?;
+    let (address, server) = bind_server_port(process_slot, |port| {
+        warp::serve(routes.clone()).try_bind_ephemeral(([127, 0, 0, 1], port))
+    })?;
     runtime.spawn(server);
     let session_dir = app_data_dir
         .join("account-slots")
@@ -440,7 +451,42 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{acquire_process_slot, has_other_processes, public_resource_path};
+    use super::{
+        acquire_process_slot, bind_server_port, has_other_processes, public_resource_path,
+    };
+
+    #[test]
+    fn server_ports_are_stable_and_distinct_for_process_slots() {
+        let ports: std::collections::HashSet<_> = (0..super::MAX_PROCESS_SLOTS)
+            .map(|slot| {
+                let port = bind_server_port(slot, Ok::<_, ()>).unwrap();
+                assert!((49152..=65535).contains(&port));
+                assert_eq!(bind_server_port(slot, Ok::<_, ()>), Ok(port));
+                port
+            })
+            .collect();
+        assert_eq!(ports.len(), super::MAX_PROCESS_SLOTS);
+    }
+
+    #[test]
+    fn occupied_server_port_falls_back_to_ephemeral_and_reports_bind_failure() {
+        let mut attempts = Vec::new();
+        let port = bind_server_port(3, |port| {
+            attempts.push(port);
+            if port == 0 {
+                Ok(60000)
+            } else {
+                Err("occupied")
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [49155, 0]);
+        assert_eq!(port, 60000);
+        assert_eq!(
+            bind_server_port(0, |_| Err::<(), _>("failed")),
+            Err("failed")
+        );
+    }
 
     #[test]
     fn static_server_only_exposes_game_assets() {

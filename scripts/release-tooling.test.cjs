@@ -111,10 +111,12 @@ test('validation accepts untracked GPUI migration files with standalone packagin
 test('staged resource checks catch ignored databases, source files and source maps before bundling', t => {
   const root = fixture(t);
   for (const file of ['index.html', 'desktop_bridge.js', 'favicon.ico', 'transporter.html', 'mod/js/main.bundle.js', 'mod/data/routes.json']) write(root, file);
+  write(root, 'mod/update.json', JSON.stringify({ ref_name: commit }));
   assert.deepEqual(validateResources(root), []);
+  write(root, 'mod/update.json', JSON.stringify({ ref_name: commit, extra: 'private' }));
   for (const file of ['mod/data/accounts.db', 'static/accounts.db-journal', 'mod/js/core/source.js']) write(root, file);
   write(root, 'mod/js/vendor.bundle.js', '//# sourceMappingURL=private.js.map');
-  assert.equal(validateResources(root).length, 4);
+  assert.equal(validateResources(root).length, 5);
 });
 
 test('version synchronization updates only the application lock entries and fails before partial writes', t => {
@@ -149,6 +151,11 @@ test('standalone configs preserve runtime resources and embed WebView2 setup in 
   assert.deepEqual(windows.icons, [path.join(projectRoot, 'desktop/icons/icon.ico')]);
   assert.ok(!windows.nsis.preinstallSection.includes('-EncodedCommand'));
   assert.ok(windows.nsis.preinstallSection.includes('-File "$PLUGINSDIR\\rf-install-webview2.ps1"'));
+  assert.equal(windows.nsis.template, path.join(projectRoot, 'scripts/windows-installer.nsi'));
+  const upgradeBranch = fs.readFileSync(windows.nsis.template, 'utf8')
+    .split('${ElseIf} $R0 == 1')[1]?.split('${ElseIf} $R0 == -1')[0];
+  assert.match(upgradeBranch || '', /\$\{If\} \$ReinstallPageCheck == 0\r?\n\s+StrCpy \$ReinstallPageCheck 2/,
+    'A first-time version upgrade must default to in-place installation');
   const encoded = windows.wix.fragments[0].match(/-EncodedCommand ([A-Za-z0-9+/=]+)/)[1];
   assert.equal(Buffer.from(encoded, 'base64').toString('utf16le'), fs.readFileSync(path.join(projectRoot, 'scripts/install-webview2.ps1'), 'utf8'));
   assert.ok(windows.wix.fragments[0].includes('-EncodedCommand ' + encoded));

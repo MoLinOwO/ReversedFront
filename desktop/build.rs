@@ -9,20 +9,23 @@ fn is_git_sha(value: &str) -> bool {
     value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn bundled_ref(root_path: &Path) -> String {
-    let github_sha = env::var("GITHUB_SHA").ok();
-    let git_sha = Command::new("git")
-        .args(["rev-parse", "HEAD"])
+fn git_sha(root_path: &Path, revision: &str) -> Option<String> {
+    Command::new("git")
+        .args(["rev-parse", revision])
         .current_dir(root_path)
         .output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .map(|value| value.trim().to_owned());
-
-    github_sha
-        .or(git_sha)
+        .map(|value| value.trim().to_owned())
         .filter(|value| is_git_sha(value))
+}
+
+fn bundled_ref(root_path: &Path) -> String {
+    env::var("GITHUB_SHA")
+        .ok()
+        .filter(|value| is_git_sha(value))
+        .or_else(|| git_sha(root_path, "HEAD"))
         .unwrap_or_else(|| FALLBACK_BUNDLED_REF.to_owned())
 }
 
@@ -33,8 +36,21 @@ fn main() {
     let resources_path = Path::new(&manifest_dir).join("resources");
 
     println!("cargo:rerun-if-changed=../web");
+    println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-changed=../.git/refs");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
-    println!("cargo:rustc-env=RF_BUNDLED_REF={}", bundled_ref(root_path));
+    let bundled_ref = bundled_ref(root_path);
+    println!("cargo:rustc-env=RF_BUNDLED_REF={bundled_ref}");
+    for (name, revision) in [
+        ("RF_BUNDLED_MOD_JS_TREE", "HEAD:web/mod/js"),
+        ("RF_BUNDLED_MOD_DATA_TREE", "HEAD:web/mod/data"),
+    ] {
+        // An unavailable Git tree leaves commit-based update detection enabled.
+        println!(
+            "cargo:rustc-env={name}={}",
+            git_sha(root_path, revision).unwrap_or_default()
+        );
+    }
 
     // Clean resources dir if it exists
     if resources_path.exists() {
@@ -75,6 +91,12 @@ fn main() {
     // Copy mod directory structure selectively (exclude node_modules and source code)
     let mod_dst = resources_path.join("mod");
     fs::create_dir_all(&mod_dst).expect("Failed to create mod dir");
+    // Installing this bundle also replaces the state of any previously downloaded Mod.
+    fs::write(
+        mod_dst.join("update.json"),
+        format!(r#"{{"ref_name":"{bundled_ref}"}}"#),
+    )
+    .expect("Failed to stage bundled Mod revision");
 
     // Copy mod/js - only compiled bundles and essential files
     let mod_js_src = web_path.join("mod").join("js");

@@ -48,7 +48,8 @@
     }
   ],
   "nsis": {
-    "installMode": "currentUser"
+    "installMode": "currentUser",
+    "template": "scripts/windows-installer.nsi"
   },
   "wix": {
     "template": "scripts/windows-installer.wxs"

@@ -18,6 +18,7 @@ function packagingConfig(root, { debug = false, target, formats } = {}, platform
   config.icons = config.icons.filter(icon => icon.endsWith(platform === 'win32' ? '.ico' : '.png'))
     .map(icon => path.join(root, icon));
   config.resources = config.resources.map(resource => ({ ...resource, src: path.join(root, resource.src) }));
+  config.nsis.template = path.join(root, config.nsis.template);
   config.wix.template = path.join(root, config.wix.template);
 
   if (platform === 'win32') {
