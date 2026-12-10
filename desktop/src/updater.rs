@@ -1295,7 +1295,12 @@ mod tests {
 
     #[test]
     fn validates_release_filename_and_rejects_remote_traversal() {
-        let filename = "ReversedFront_v3.4.1.exe";
+        let filename = match std::env::consts::OS {
+            "windows" => "ReversedFront_v3.4.1.exe",
+            "macos" => "ReversedFront_v3.4.1.dmg",
+            "linux" => "ReversedFront_v3.4.1.AppImage",
+            other => panic!("unsupported release platform: {other}"),
+        };
         let url = format!("{GITHUB_RELEASE_DOWNLOAD_PREFIX}v3.4.1/{filename}");
         assert!(validate_download_request(&url, filename).is_ok());
         assert!(validate_download_request(&url, "ReversedFront_v3.4.1.msi").is_err());
