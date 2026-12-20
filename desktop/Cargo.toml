@@ -1,4 +1,5 @@
 [package]
+license-file = "../LICENSE"
 name = "rf-desktop"
 version = "3.5.1"
 description = "Reversed Front Desktop App"
